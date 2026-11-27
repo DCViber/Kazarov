@@ -27,5 +27,5 @@ void                 ArenaMemoryUnmap(ArenaMemory &memory);
 kz::size_t           ArenaMemoryPageSize();
 
 inline bool IsAbove4GiB(const void *pointer) {
-    return reinterpret_cast<kz::uptr>(pointer) >> 32 != 0;
+    return static_cast<std::uint64_t>(reinterpret_cast<kz::uptr>(pointer)) >> 32 != 0;
 }
