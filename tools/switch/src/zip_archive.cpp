@@ -41,12 +41,8 @@ void Require(bool condition) {
 /**
  * Reads an exact byte range from the shared archive stream.
  */
-void ReadAt(std::ifstream &file, std::uint64_t offset, std::span<std::uint8_t> bytes) {
-    Require(offset <= static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()));
-    file.clear();
-    file.seekg(static_cast<std::streamoff>(offset));
-    file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    Require(file && static_cast<std::size_t>(file.gcount()) == bytes.size());
+void ReadAt(kazarov::RandomAccessFile &file, std::uint64_t offset, std::span<std::uint8_t> bytes) {
+    Require(file.ReadAt(offset, bytes));
 }
 
 /**
@@ -86,12 +82,12 @@ std::atomic<std::uint64_t> next_archive_id{1};
 
 namespace kazarov {
 
-std::ifstream &ZipArchive::Stream() const {
-    thread_local std::unordered_map<std::uint64_t, std::unique_ptr<std::ifstream> > streams;
-    auto                                                                           &stream = streams[id_];
+RandomAccessFile &ZipArchive::Stream() const {
+    thread_local std::unordered_map<std::uint64_t, std::unique_ptr<RandomAccessFile> > streams;
+    auto                                                                              &stream = streams[id_];
     if (stream == nullptr) {
-        stream = std::make_unique<std::ifstream>(path_, std::ios::binary);
-        Require(stream->is_open());
+        stream = std::make_unique<RandomAccessFile>(path_);
+        Require(stream->IsOpen());
     }
     return *stream;
 }
@@ -108,11 +104,13 @@ std::uint64_t ZipArchive::LocalDataStart(const Entry &entry, std::span<const std
 }
 
 ZipArchive::ZipArchive(const std::filesystem::path &path) : path_(path), id_(next_archive_id.fetch_add(1)) {
-    std::ifstream &file = Stream();
-    const auto file_size = std::filesystem::file_size(path);
-    Require(file_size >= 22);
-    std::vector<std::uint8_t> tail(static_cast<std::size_t>(std::min<std::uint64_t>(file_size, 65557)));
-    ReadAt(file, file_size - tail.size(), tail);
+    RandomAccessFile &file = Stream();
+    // Through the open file, not std::filesystem: the Vita's stat cannot report a size past 2 GiB.
+    const auto file_size = file.Size();
+    Require(file_size.has_value());
+    Require(*file_size >= 22);
+    std::vector<std::uint8_t> tail(static_cast<std::size_t>(std::min<std::uint64_t>(*file_size, 65557)));
+    ReadAt(file, *file_size - tail.size(), tail);
     std::size_t end = tail.size();
     for (std::size_t at = tail.size() - 21; at-- > 0;) {
         if (U32(tail.data() + at) == 0x06054b50 && at + 22 + U16(tail.data() + at + 20) == tail.size()) {
@@ -126,7 +124,7 @@ ZipArchive::ZipArchive(const std::filesystem::path &path) : path_(path), id_(nex
     std::uint64_t count = U16(eocd + 10);
     std::uint64_t central_size = U32(eocd + 12);
     std::uint64_t central = U32(eocd + 16);
-    const auto    trailer = file_size - tail.size() + end;
+    const auto    trailer = *file_size - tail.size() + end;
     if (count == 0xffff || central_size == 0xffffffff || central == 0xffffffff) {
         Require(trailer >= 20);
         std::array<std::uint8_t, 20> locator{};
@@ -225,8 +223,8 @@ bool ZipArchive::Read(std::size_t index, std::span<std::uint8_t> output) const {
     }
     const auto &entry = entries_[index];
     try {
-        std::ifstream &file = Stream();
-        std::uint64_t  offset = 0;
+        RandomAccessFile &file = Stream();
+        std::uint64_t     offset = 0;
         {
             std::scoped_lock lock(mutex_);
             offset = data_offsets_[index];

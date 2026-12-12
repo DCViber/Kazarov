@@ -2,11 +2,12 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <span>
 #include <string>
 #include <vector>
+
+#include "platform/random_access_file.hpp"
 
 namespace kazarov {
 
@@ -60,7 +61,7 @@ private:
     /**
      * Returns the calling thread's own stream on the archive, so reads on different threads never wait for each other.
      */
-    std::ifstream &Stream() const;
+    RandomAccessFile &Stream() const;
 
     /**
      * Validates the local file header at the start of bytes, read from the entry's header offset, and returns how far

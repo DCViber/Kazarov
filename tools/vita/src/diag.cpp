@@ -7,8 +7,12 @@
 // - Backtraces: abort and every C++ exception (the first 32) log the return addresses up the stack, with an anchor
 //   address so they can be matched to the ELF with addr2line (the Vita loads the game where it chooses). Both are
 //   link-time wraps (-Wl,--wrap=abort,--wrap=__cxa_throw, cmake/KazarovVita.cmake).
+// - exit: the game's log is written out (KzVitaBeforeExit, if the game defines it), then the process ends at once.
+//   Running the C library's exit handlers with the logger's thread still alive crashed that thread in libpthread's
+//   clean-up, which lost the log of the failure that caused the exit.
 
 #include <psp2/ctrl.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
 #include <atomic>
@@ -107,6 +111,22 @@ void __real___cxa_throw(void *object, std::type_info *type, void (*destroy)(void
         KzVitaLogBacktrace(what);
     }
     __real___cxa_throw(object, type, destroy);
+    __builtin_unreachable();
+}
+
+/** The game's hook to flush its own log before the process ends (weak: optional). */
+[[gnu::weak]] void KzVitaBeforeExit();
+
+[[noreturn]] void __wrap_exit(int status) {
+    if (KzVitaBeforeExit != nullptr) {
+        KzVitaBeforeExit();
+    }
+    std::fprintf(stderr, "vita: exit %d\n", status);
+    if (status != 0) {
+        KzVitaLogBacktrace("exit with failure");
+    }
+    std::fflush(nullptr);
+    sceKernelExitProcess(status);
     __builtin_unreachable();
 }
 
