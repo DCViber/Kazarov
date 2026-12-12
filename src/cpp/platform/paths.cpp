@@ -98,6 +98,15 @@ bool DeviceRooted([[maybe_unused]] const fs::path &path) {
     }
     std::string first = path.begin()->string();
     return first.size() > 1 && first.back() == ':';
+#elifdef __vita__
+    // The Vita's devices are written "ux0:data/...", with no separator after the colon, so the first component is
+    // "ux0:data"; any colon after its first character names a device.
+    if (path.begin() == path.end()) {
+        return false;
+    }
+    std::string       first = path.begin()->string();
+    const std::size_t colon = first.find(':');
+    return colon != std::string::npos && colon > 0;
 #else
     return false;
 #endif

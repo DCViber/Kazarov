@@ -134,8 +134,10 @@ function(kz_port_host_library target)
     endforeach()
 
     set(unlit_header "${generated_dir}/shaders/mesh_prog0_unlit.vert.spv.hpp")
-    list(APPEND shader_headers ${unlit_header})
-    if(NOT shaders_defined)
+    if(NOT VITA)
+        list(APPEND shader_headers ${unlit_header})
+    endif()
+    if(NOT shaders_defined AND NOT VITA)
         add_custom_command(OUTPUT ${unlit_header}
             COMMAND ${GLSLANG_VALIDATOR} -V --target-env ${shader_env} --quiet
                 -DKZ_PROG0_UNLIT_VERTEX=1 --vn mesh_prog0_unlit_vert
@@ -154,7 +156,7 @@ function(kz_port_host_library target)
     endif()
     if(VITA)
         # Every gfx unit but the TIM2 decoder drives Vulkan; the project supplies the Vita's renderer.
-        list(FILTER host_sources EXCLUDE REGEX "/gfx/(displaylist|draw|memory|pipelines|readback|renderer|requirements|resources|thread|vulkan_android)\\.cpp$")
+        list(FILTER host_sources EXCLUDE REGEX "/gfx/(alpha_trace|displaylist|draw|memory|pipelines|readback|renderer|requirements|resources|thread|vulkan_android)\\.cpp$")
     endif()
 
     _kz_port_headers_target()

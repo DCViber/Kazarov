@@ -25,7 +25,7 @@
 #include "platform/window.hpp"
 
 #ifdef __vita__
-extern "C" unsigned VitaRearTouchButtons(); // port/vita/src/main.cpp: the rear touchpad as L2 and R2
+extern "C" unsigned VitaTouchButtons(); // tools/vita/src/touch.cpp: a touchpad as L2 and R2
 #endif
 
 namespace {
@@ -566,7 +566,7 @@ void ReadGamepad(SDL_Gamepad *gamepad, InputPadState &state) {
     StickPairToBytes(axes[0], axes[1], state.left_x, state.left_y);
     StickPairToBytes(axes[2], axes[3], state.right_x, state.right_y);
 #ifdef __vita__
-    state.buttons |= static_cast<std::uint16_t>(VitaRearTouchButtons());
+    state.buttons |= static_cast<std::uint16_t>(VitaTouchButtons());
 #endif
     float rate[3];
     if (!GyroActive() || Deflected(state.right_x) || Deflected(state.right_y) ||
