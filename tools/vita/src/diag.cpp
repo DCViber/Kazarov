@@ -27,6 +27,8 @@
 #include <system_error>
 #include <typeinfo>
 
+extern "C" void KzVitaLogDrain(); // below: writes out the gathered log.txt lines
+
 namespace {
 
 constexpr unsigned kHangDumpButtons = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT;
@@ -40,6 +42,7 @@ int HangDumpThread(SceSize, void *) {
             if (++held == 12) {
                 std::fprintf(stderr, "vita: hang dump requested (L+R+SELECT): crashing on purpose for a core dump\n");
                 std::fflush(nullptr);
+    KzVitaLogDrain();
                 __builtin_trap();
             }
         } else {
@@ -96,6 +99,7 @@ void KzVitaLogBacktrace(const char *what) {
     }
     std::fprintf(stderr, "\n");
     std::fflush(stderr);
+    KzVitaLogDrain();
 }
 
 void __real___cxa_throw(void *object, std::type_info *type, void (*destroy)(void *));
@@ -261,6 +265,7 @@ void KzVitaHeapWatchDump(std::FILE *out) {
         KzVitaLogBacktrace("exit with failure");
     }
     std::fflush(nullptr);
+    KzVitaLogDrain();
     sceKernelExitProcess(status);
     __builtin_unreachable();
 }
@@ -269,7 +274,178 @@ void KzVitaHeapWatchDump(std::FILE *out) {
 [[noreturn]] void __wrap_abort() {
     KzVitaLogBacktrace("abort");
     std::fflush(nullptr);
+    KzVitaLogDrain();
     __real_abort();
 }
 
 } // extern "C"
+
+// log.txt: stdout and stderr writes, gathered under a lock (see VitaMain).
+#include <reent.h>
+
+extern "C" _ssize_t __real__write_r(struct _reent *reent, int fd, const void *data, size_t bytes);
+
+namespace logcapture {
+constexpr std::size_t kBytes = 64 * 1024;
+char                  buffer[kBytes];
+std::size_t           used = 0;
+int                   out_fd = -1;
+int                   err_fd = -1;
+std::atomic<int>      lock{0};
+int                   lock_owner = 0;
+
+// A thread that already holds it (a crash report while it was logging) goes on without waiting.
+bool Acquire() {
+    const int self = sceKernelGetThreadId();
+    if (lock_owner == self) {
+        return false;
+    }
+    int expected = 0;
+    while (!lock.compare_exchange_weak(expected, 1, std::memory_order_acquire)) {
+        expected = 0;
+        sceKernelDelayThread(0);
+    }
+    lock_owner = self;
+    return true;
+}
+
+void Release() {
+    lock_owner = 0;
+    lock.store(0, std::memory_order_release);
+}
+
+// Called with the lock held.
+void DrainLocked() {
+    std::size_t at = 0;
+    while (at < used) {
+        const _ssize_t wrote = __real__write_r(_REENT, err_fd, buffer + at, used - at);
+        if (wrote <= 0) {
+            break;
+        }
+        at += static_cast<std::size_t>(wrote);
+    }
+    used = 0;
+}
+} // namespace logcapture
+
+extern "C" void KzVitaLogCapture(int out_fd, int err_fd) {
+    logcapture::out_fd = out_fd;
+    logcapture::err_fd = err_fd;
+}
+
+extern "C" void KzVitaLogDrain() {
+    if (logcapture::err_fd < 0) {
+        return;
+    }
+    const bool locked = logcapture::Acquire();
+    logcapture::DrainLocked();
+    if (locked) {
+        logcapture::Release();
+    }
+}
+
+extern "C" _ssize_t __wrap__write_r(struct _reent *reent, int fd, const void *data, size_t bytes) {
+    using namespace logcapture;
+    if (err_fd < 0 || (fd != out_fd && fd != err_fd)) {
+        return __real__write_r(reent, fd, data, bytes);
+    }
+    const bool locked = Acquire();
+    if (used + bytes > kBytes) {
+        DrainLocked();
+    }
+    if (bytes > kBytes) {
+        __real__write_r(reent, err_fd, data, bytes);
+    } else {
+        std::memcpy(buffer + used, data, bytes);
+        used += bytes;
+    }
+    if (locked) {
+        Release();
+    }
+    return static_cast<_ssize_t>(bytes);
+}
+
+// printf's %z, %t and %j.
+//
+// VitaSDK's newlib printf does not know the C99 size modifiers: "%zu" came out as "zu" without taking its argument,
+// so the next conversion took it instead ("operand[%zu]=%s" read the operand number as text and crashed). Every
+// printf of the C library ends in one of these four, which get the format with z and t dropped (size_t and
+// ptrdiff_t are int-sized here) and j as ll (intmax_t is 64-bit).
+#include <cstdarg>
+
+extern "C" int __real__vfprintf_r(struct _reent *, FILE *, const char *, va_list);
+extern "C" int __real__svfprintf_r(struct _reent *, FILE *, const char *, va_list);
+extern "C" int __real__vfiprintf_r(struct _reent *, FILE *, const char *, va_list);
+extern "C" int __real__svfiprintf_r(struct _reent *, FILE *, const char *, va_list);
+
+namespace c99format {
+constexpr std::size_t kBytes = 1024;
+
+// The format with the modifiers rewritten into out, or the format itself when it has none (or does not fit).
+const char *Translate(const char *format, char (&out)[kBytes]) {
+    bool needed = false;
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p == 'z' || *p == 't' || *p == 'j') {
+            needed = true;
+            break;
+        }
+    }
+    if (!needed) {
+        return format;
+    }
+    std::size_t used = 0;
+    const char *p = format;
+    while (*p != '\0') {
+        if (used + 3 >= kBytes) {
+            return format;
+        }
+        const char c = *p++;
+        out[used++] = c;
+        if (c != '%') {
+            continue;
+        }
+        if (*p == '%') {
+            out[used++] = *p++;
+            continue;
+        }
+        // Flags, width, precision and length up to the conversion letter.
+        while (*p != '\0' && std::strchr("-+ #0123456789.*'hlLqztj", *p) != nullptr) {
+            if (used + 3 >= kBytes) {
+                return format;
+            }
+            const char m = *p++;
+            if (m == 'z' || m == 't') {
+                continue;
+            }
+            if (m == 'j') {
+                out[used++] = 'l';
+                out[used++] = 'l';
+                continue;
+            }
+            out[used++] = m;
+        }
+    }
+    out[used] = '\0';
+    return out;
+}
+} // namespace c99format
+
+extern "C" int __wrap__vfprintf_r(struct _reent *reent, FILE *file, const char *format, va_list args) {
+    char buffer[c99format::kBytes];
+    return __real__vfprintf_r(reent, file, c99format::Translate(format, buffer), args);
+}
+
+extern "C" int __wrap__svfprintf_r(struct _reent *reent, FILE *file, const char *format, va_list args) {
+    char buffer[c99format::kBytes];
+    return __real__svfprintf_r(reent, file, c99format::Translate(format, buffer), args);
+}
+
+extern "C" int __wrap__vfiprintf_r(struct _reent *reent, FILE *file, const char *format, va_list args) {
+    char buffer[c99format::kBytes];
+    return __real__vfiprintf_r(reent, file, c99format::Translate(format, buffer), args);
+}
+
+extern "C" int __wrap__svfiprintf_r(struct _reent *reent, FILE *file, const char *format, va_list args) {
+    char buffer[c99format::kBytes];
+    return __real__svfiprintf_r(reent, file, c99format::Translate(format, buffer), args);
+}

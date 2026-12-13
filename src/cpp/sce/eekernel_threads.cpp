@@ -217,9 +217,21 @@ struct Context : SanitizerStack {
 
 void ContextInitMain(Context &) {}
 
+#ifdef __vita__
+// The Vita kernel stops a thread that waits in the kernel on a stack it did not give it: fiber stacks come from the
+// game thread's own stack (tools/vita/src/threads.cpp).
+extern "C" void *KzVitaFiberStackAlloc(std::size_t bytes);
+extern "C" void  KzVitaFiberStackFree(void *stack);
+#define KZ_FIBER_STACK_ALLOC(bytes) KzVitaFiberStackAlloc(bytes)
+#define KZ_FIBER_STACK_FREE(stack) KzVitaFiberStackFree(stack)
+#else
+#define KZ_FIBER_STACK_ALLOC(bytes) std::malloc(bytes)
+#define KZ_FIBER_STACK_FREE(stack) std::free(stack)
+#endif
+
 void ContextCreate(Context &c) {
     static_cast<SanitizerStack &>(c) = {};
-    c.stack = std::malloc(kStackSize);
+    c.stack = KZ_FIBER_STACK_ALLOC(kStackSize);
     if (c.stack == nullptr) {
         kz::Abort("eekernel", "out of memory for a thread stack");
     }
@@ -243,7 +255,7 @@ void ContextSwitch(Context &prev, Context &next) {
 }
 
 void ContextDestroy(Context &c) {
-    std::free(c.stack);
+    KZ_FIBER_STACK_FREE(c.stack);
     c.stack = nullptr;
 }
 

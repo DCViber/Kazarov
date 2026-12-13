@@ -32,6 +32,9 @@
 #include "vita_memory.hpp"
 
 void KzVitaStartDiagnostics(); // diag.cpp: the L+R+SELECT hang dump
+extern "C" void KzVitaLogCapture(int out_fd, int err_fd); // diag.cpp
+extern "C" void KzVitaLogDrain();                          // diag.cpp
+extern "C" int  KzVitaRunOnGameThread(int (*run)(int, const char **), int argc, const char **argv); // threads.cpp
 extern "C" void KzVitaHeapWatchEnable();          // diag.cpp: track heap blocks of 256 KB or more
 extern "C" void KzVitaHeapWatchDump(std::FILE *); // diag.cpp: list them
 
@@ -118,16 +121,17 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
     std::freopen(KZ_VITA_ROOT "/log.txt", "a", stdout);
     std::freopen(KZ_VITA_ROOT "/log.txt", "a", stderr);
     std::fprintf(stderr, "%s on PS Vita, built " __DATE__ " " __TIME__ "\n", KZ_VITA_APPLICATION_NAME);
-    // Buffered, and written out by a thread twice a second: every unbuffered line was its own write to the
-    // memory card, and a burst of them held up a frame.
-    static char out_buffer[32 * 1024], err_buffer[64 * 1024];
-    setvbuf(stdout, out_buffer, _IOFBF, sizeof out_buffer);
-    setvbuf(stderr, err_buffer, _IOFBF, sizeof err_buffer);
+    // VitaSDK's newlib does not lock a FILE: two threads printing to one buffered stream wrote over each other's
+    // lines (and could run past the buffer). The streams are unbuffered, so each printf is one write, and
+    // __wrap__write_r gathers the log's writes in a locked buffer that a thread writes out twice a second (every
+    // line as its own write to the memory card held up a frame).
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    KzVitaLogCapture(fileno(stdout), fileno(stderr));
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            std::fflush(stdout);
-            std::fflush(stderr);
+            KzVitaLogDrain();
         }
     }).detach();
 
@@ -175,7 +179,8 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
 
     std::fprintf(stderr, "vita: root %s; the game's main begins %.0f ms after the process started\n", KZ_VITA_ROOT,
                  sceKernelGetProcessTimeWide() / 1000.0);
-    const int result = run(static_cast<int>(args.size()) - 1, args.data());
+    // On a thread with a large stack, from which the PS2 threads' fiber stacks are cut (threads.cpp).
+    const int result = KzVitaRunOnGameThread(run, static_cast<int>(args.size()) - 1, args.data());
     std::fprintf(stderr, "vita: game returned %d\n", result);
     std::fflush(nullptr);
 
