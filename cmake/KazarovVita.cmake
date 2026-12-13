@@ -102,6 +102,10 @@ function(kz_vita_vpk target)
     # functions feed the heap watch, off unless KZ_VITA_MEMLOG=2 (tools/vita/src/diag.cpp).
     target_link_options(${target} PRIVATE -Wl,--wrap=abort -Wl,--wrap=__cxa_throw -Wl,--wrap=exit
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=free)
+    # vita-elf-create appends a few KB of SCE metadata after the code segment; when the code happened to end just
+    # below the next 64 KB boundary there was no room before the data ("segment 1 overlaps"). VitaSDK's linker
+    # script reserves __sce_headroom bytes for it.
+    target_link_options(${target} PRIVATE -Wl,--defsym=__sce_headroom=0x4000)
     target_link_libraries(${target} PRIVATE zstd z
         SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceAudioIn_stub SceCtrl_stub SceCommonDialog_stub
         SceDisplay_stub SceGxm_stub SceHid_stub SceIme_stub SceKernelDmacMgr_stub SceMotion_stub
