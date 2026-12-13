@@ -1,0 +1,119 @@
+--- a/include/simdjson/dom/document-inl.h
++++ b/include/simdjson/dom/document-inl.h
+@@ -34,6 +34,12 @@
+     return SUCCESS;
+   }
+ 
++#ifdef __vita__
++  // The PS Vita has too little memory for the worst case below (8 bytes of tape and 5/3 bytes of strings per byte of
++  // JSON: some 190 MB for a 13 MB document). Stage 2 sizes both from what stage 1 found instead (fallback.cpp).
++  allocated_capacity = capacity;
++  return SUCCESS;
++#endif
+   // a pathological input like "[[[[..." would generate capacity tape elements, so
+   // need a capacity of at least capacity + 1, but it is also possible to do
+   // worse with "[7,7,7,7,6,7,7,7,6,7,7,6,[7,7,7,7,6,7,7,7,6,7,7,6,7,7,7,7,7,7,6"
+--- a/include/simdjson/generic/dom_parser_implementation.h
++++ b/include/simdjson/generic/dom_parser_implementation.h
+@@ -27,6 +27,10 @@
+   const uint8_t *buf{};
+   /** Length passed to stage 1 */
+   size_t len{0};
++#ifdef __vita__
++  /** Entries allocated in structural_indexes: it starts small and stage 1 grows it (PS Vita). */
++  size_t vita_structural_capacity{0};
++#endif
+   /** Document passed to stage 2 */
+   dom::document *doc{};
+ 
+@@ -69,6 +73,11 @@
+   }
+   size_t max_structures = rounded_capacity + 9;
+   if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
++#ifdef __vita__
++  // One entry per byte is the worst case; real JSON has several bytes per structural. Stage 1 grows the array.
++  max_structures = rounded_capacity / 8 + 64;
++  vita_structural_capacity = max_structures;
++#endif
+   structural_indexes.reset( new (std::nothrow) uint32_t[max_structures] );
+   if (!structural_indexes) { _capacity = 0; return MEMALLOC; }
+   structural_indexes[0] = 0;
+--- a/src/fallback.cpp
++++ b/src/fallback.cpp
+@@ -52,6 +52,23 @@
+ }
+ 
+ simdjson_inline void add_structural() {
++#ifdef __vita__
++  // Keep room for this entry and the three sentinels written after the scan.
++  const size_t used = size_t(next_structural_index - parser.structural_indexes.get());
++  if (simdjson_unlikely(parser.vita_structural_capacity - used < 4)) {
++    const size_t grown = parser.vita_structural_capacity * 2 + 64;
++    uint32_t *indexes = new (std::nothrow) uint32_t[grown];
++    if (indexes == nullptr) {
++      error = MEMALLOC;
++      idx = len;
++      return;
++    }
++    std::memcpy(indexes, parser.structural_indexes.get(), used * sizeof(uint32_t));
++    parser.structural_indexes.reset(indexes);
++    parser.vita_structural_capacity = grown;
++    next_structural_index = indexes + used;
++  }
++#endif
+   *next_structural_index = idx;
+   next_structural_index++;
+ }
+@@ -442,11 +459,52 @@
+ namespace simdjson {
+ namespace fallback {
+ 
++#ifdef __vita__
++namespace {
++// Gives the document a tape and string buffer for exactly what stage 1 found, instead of the worst case per byte of
++// JSON (document::allocate). Each structural yields at most: '{' '[' '}' ']' one tape word; a string one tape word and
++// its unescaped bytes (never more than the bytes up to the next structural) plus a 4-byte length and a terminator; a
++// number or literal two tape words; ':' and ',' nothing. The root takes two words.
++error_code vita_size_document(const dom_parser_implementation &parser, dom::document &doc) noexcept {
++  size_t tape = 2 + 64;
++  size_t strings = SIMDJSON_PADDING + 64;
++  const uint32_t count = parser.n_structural_indexes;
++  for (uint32_t i = parser.next_structural_index; i < count; i++) {
++    const uint32_t at = parser.structural_indexes[i];
++    const uint32_t end = i + 1 < count ? parser.structural_indexes[i + 1] : uint32_t(parser.len);
++    switch (parser.buf[at]) {
++      case '{': case '[': case '}': case ']': tape += 1; break;
++      case ':': case ',': break;
++      case '"': tape += 1; strings += size_t(end - at) + 5; break;
++      // Numbers may be kept as strings (number_as_string), so they are counted for the string buffer too.
++      default: tape += 2; strings += size_t(end - at) + 5; break;
++    }
++  }
++  doc.tape.reset();
++  doc.string_buf.reset();
++  doc.tape.reset(new (std::nothrow) uint64_t[SIMDJSON_ROUNDUP_N(tape, 64)]);
++  doc.string_buf.reset(new (std::nothrow) uint8_t[SIMDJSON_ROUNDUP_N(strings, 64)]);
++  if (!doc.tape || !doc.string_buf) {
++    doc.tape.reset();
++    doc.string_buf.reset();
++    return MEMALLOC;
++  }
++  return SUCCESS;
++}
++} // namespace
++#endif
++
+ simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
++#ifdef __vita__
++  if (auto error = vita_size_document(*this, _doc)) { return error; }
++#endif
+   return stage2::tape_builder::parse_document<false>(*this, _doc);
+ }
+ 
+ simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
++#ifdef __vita__
++  if (auto error = vita_size_document(*this, _doc)) { return error; }
++#endif
+   return stage2::tape_builder::parse_document<true>(*this, _doc);
+ }
+ 

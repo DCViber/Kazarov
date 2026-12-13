@@ -4,14 +4,53 @@
 #include <sys/reent.h>
 
 #ifdef _REENT_SMALL
-#error "The Switch exit registry requires newlib's full _atexit structure"
+#error "The console exit registry requires newlib's full _atexit structure"
 #endif
 
 _Static_assert(_ATEXIT_SIZE <= sizeof(__ULong) * CHAR_BIT, "Exit callback masks must cover every table slot");
 
+#ifdef __vita__
+// The Vita's newlib (also used there, cmake/KazarovVita.cmake) has no locks: its lock macros do nothing, and its
+// own registry stops at 32 callbacks. A recursive spinlock keyed on the kernel thread guards this one instead; it
+// works before pthreads are set up, as static constructors register callbacks early.
+#include <psp2/kernel/threadmgr.h>
+
+static int exit_lock_owner = 0;
+static int exit_lock_depth = 0;
+
+static void ExitLockAcquire(void) {
+    const int self = sceKernelGetThreadId();
+    if (__atomic_load_n(&exit_lock_owner, __ATOMIC_ACQUIRE) == self) {
+        ++exit_lock_depth;
+        return;
+    }
+    for (;;) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&exit_lock_owner, &expected, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            break;
+        }
+        sceKernelDelayThread(0);
+    }
+    exit_lock_depth = 1;
+}
+
+static void ExitLockRelease(void) {
+    if (--exit_lock_depth == 0) {
+        __atomic_store_n(&exit_lock_owner, 0, __ATOMIC_RELEASE);
+    }
+}
+
+#undef __lock_acquire_recursive
+#undef __lock_release_recursive
+#define __lock_acquire_recursive(lock) ExitLockAcquire()
+#define __lock_release_recursive(lock) ExitLockRelease()
+#endif
+
 struct _atexit __atexit0 = _ATEXIT_INIT;
 struct _atexit *__atexit = NULL;
+#ifndef __vita__
 __LOCK_INIT_RECURSIVE(, __atexit_recursive_mutex);
+#endif
 
 /**
  * Identifies the callback signatures accepted by newlib's exit registration ABI.

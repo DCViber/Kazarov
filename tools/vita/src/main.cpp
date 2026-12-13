@@ -4,7 +4,9 @@
 //   data.zip, data.json  the game data extracted on a PC
 //   args.txt             extra command-line words, as on the Switch
 //   log.txt              stdout and stderr of the last run
-//   memlog.txt           memory use every two seconds, with --env KZ_VITA_MEMLOG=1
+//   memlog.txt           memory use every two seconds, with --env KZ_VITA_MEMLOG=1; with KZ_VITA_MEMLOG=2 also
+//                        every heap block of 256 KB or more still held, and where it was allocated, every ten
+//                        seconds (port/vita/tools/symbolize.sh memlog.txt names them)
 //
 // Hold L + R + SELECT for 3 seconds to crash on purpose for a core dump (diag.cpp).
 
@@ -30,6 +32,8 @@
 #include "vita_memory.hpp"
 
 void KzVitaStartDiagnostics(); // diag.cpp: the L+R+SELECT hang dump
+extern "C" void KzVitaHeapWatchEnable();          // diag.cpp: track heap blocks of 256 KB or more
+extern "C" void KzVitaHeapWatchDump(std::FILE *); // diag.cpp: list them
 
 #ifndef KZ_VITA_ROOT
 #error "KZ_VITA_ROOT must name the game's folder, e.g. ux0:data/chronicletwo"
@@ -51,6 +55,9 @@ void KzVitaStartDiagnostics(); // diag.cpp: the L+R+SELECT hang dump
 extern "C" {
 __attribute__((used)) int _newlib_heap_size_user = KZ_VITA_HEAP_MB * 1024 * 1024;
 }
+
+/** Bytes of the newlib heap in use, for memory marks in the game's code (KZ_VITA_MEMLOG). */
+extern "C" std::size_t KzVitaHeapUsed() { return static_cast<std::size_t>(mallinfo().uordblks); }
 
 namespace {
 
@@ -74,7 +81,7 @@ void LogMemory(std::FILE *log, unsigned seconds) {
     std::fflush(log);
 }
 
-void MemoryLogger() {
+void MemoryLogger(bool watch) {
     std::FILE *log = std::fopen(KZ_VITA_ROOT "/memlog.txt", "w");
     if (log == nullptr) {
         return;
@@ -83,6 +90,9 @@ void MemoryLogger() {
     unsigned seconds = 0;
     while (g_running.load()) {
         LogMemory(log, seconds);
+        if (watch && seconds % 10 == 0) {
+            KzVitaHeapWatchDump(log);
+        }
         std::this_thread::sleep_for(std::chrono::seconds(2));
         seconds += 2;
     }
@@ -155,8 +165,12 @@ int VitaMain(int argc, const char **argv, VitaRunFunction run) {
 
     KzVitaStartDiagnostics();
     std::thread memory_logger;
-    if (const char *memlog = std::getenv("KZ_VITA_MEMLOG"); memlog != nullptr && memlog[0] == '1') {
-        memory_logger = std::thread(MemoryLogger);
+    if (const char *memlog = std::getenv("KZ_VITA_MEMLOG"); memlog != nullptr && (memlog[0] == '1' || memlog[0] == '2')) {
+        const bool watch = memlog[0] == '2';
+        if (watch) {
+            KzVitaHeapWatchEnable();
+        }
+        memory_logger = std::thread(MemoryLogger, watch);
     }
 
     std::fprintf(stderr, "vita: root %s; the game's main begins %.0f ms after the process started\n", KZ_VITA_ROOT,

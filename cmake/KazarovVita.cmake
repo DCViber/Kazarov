@@ -68,6 +68,8 @@ endif()
 # switch added.
 function(kz_vita_host target)
     set_source_files_properties("${KZ_PORT_ROOT}/platform/memory.cpp" PROPERTIES HEADER_FILE_ONLY ON)
+    # newlib's exit registry stops at 32 callbacks and has no lock on the Vita: Kazarov's grows and is guarded.
+    target_sources(${target} PRIVATE "${KZ_VITA_DIR}/../switch/src/exit.c")
     target_sources(${target} PRIVATE "${KZ_VITA_DIR}/src/memory.cpp" "${KZ_VITA_DIR}/src/ucontext.cpp"
         "${KZ_VITA_DIR}/src/threads.cpp" "${KZ_VITA_DIR}/src/touch.cpp" "${KZ_VITA_DIR}/src/diag.cpp")
 endfunction()
@@ -96,8 +98,10 @@ function(kz_vita_vpk target)
     # A second -pthread would link libpthread twice and fail with multiple definitions, so Threads::Threads is
     # empty on the Vita (above) and this is the only one.
     target_link_options(${target} PRIVATE -pthread)
-    # abort and C++ exceptions log a backtrace first; exit flushes the logs and ends the process (tools/vita/src/diag.cpp).
-    target_link_options(${target} PRIVATE -Wl,--wrap=abort -Wl,--wrap=__cxa_throw -Wl,--wrap=exit)
+    # abort and C++ exceptions log a backtrace first; exit flushes the logs and ends the process; the heap
+    # functions feed the heap watch, off unless KZ_VITA_MEMLOG=2 (tools/vita/src/diag.cpp).
+    target_link_options(${target} PRIVATE -Wl,--wrap=abort -Wl,--wrap=__cxa_throw -Wl,--wrap=exit
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=free)
     target_link_libraries(${target} PRIVATE zstd z
         SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceAudioIn_stub SceCtrl_stub SceCommonDialog_stub
         SceDisplay_stub SceGxm_stub SceHid_stub SceIme_stub SceKernelDmacMgr_stub SceMotion_stub
