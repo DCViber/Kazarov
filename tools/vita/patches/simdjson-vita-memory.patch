@@ -20,19 +20,20 @@
    /** Length passed to stage 1 */
    size_t len{0};
 +#ifdef __vita__
-+  /** Entries allocated in structural_indexes: it starts small and stage 1 grows it (PS Vita). */
++  /** Entries allocated in structural_indexes: stage 1 sizes it for each document and frees it after stage 2 (PS Vita). */
 +  size_t vita_structural_capacity{0};
 +#endif
    /** Document passed to stage 2 */
    dom::document *doc{};
  
-@@ -69,6 +73,11 @@
+@@ -69,6 +73,12 @@
    }
    size_t max_structures = rounded_capacity + 9;
    if(max_structures > SIZE_MAX / sizeof(uint32_t)) { return CAPACITY; }
 +#ifdef __vita__
-+  // One entry per byte is the worst case; real JSON has several bytes per structural. Stage 1 grows the array.
-+  max_structures = rounded_capacity / 8 + 64;
++  // One entry per byte is the worst case; real JSON has several bytes per structural. Stage 1 counts them and makes
++  // the array that size, so only a placeholder is made here.
++  max_structures = 64;
 +  vita_structural_capacity = max_structures;
 +#endif
    structural_indexes.reset( new (std::nothrow) uint32_t[max_structures] );
@@ -64,7 +65,62 @@
    *next_structural_index = idx;
    next_structural_index++;
  }
-@@ -442,11 +459,52 @@
+@@ -306,9 +323,54 @@
+ } // namespace stage1
+ } // unnamed namespace
+ 
++#ifdef __vita__
++namespace {
++// Counts the structurals stage 1 will record (strings, operators, runs of other characters), never fewer, so the
++// index array is made once at its size: growing it by doubling held up to three times the need at once (some 40 MB
++// for a 13 MB glTF). Strings are skipped to their closing quote, escapes included.
++size_t vita_count_structurals(const uint8_t *buf, size_t len) noexcept {
++  size_t count = 0;
++  size_t i = 0;
++  while (i < len) {
++    const uint8_t c = buf[i];
++    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { i++; continue; }
++    count++;
++    if (c == '"') {
++      i++;
++      while (i < len && buf[i] != '"') { i += buf[i] == '\\' ? 2 : 1; }
++      i++;
++    } else if (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',') {
++      i++;
++    } else {
++      i++;
++      while (i < len) {
++        const uint8_t d = buf[i];
++        if (d == ' ' || d == '\t' || d == '\n' || d == '\r' || d == '{' || d == '}' || d == '[' || d == ']' ||
++            d == ':' || d == ',' || d == '"') { break; }
++        i++;
++      }
++    }
++  }
++  return count;
++}
++} // namespace
++#endif
++
+ simdjson_warn_unused error_code dom_parser_implementation::stage1(const uint8_t *_buf, size_t _len, stage1_mode partial) noexcept {
+   this->buf = _buf;
+   this->len = _len;
++#ifdef __vita__
++  {
++    // Room for the three sentinels, the entry streaming_final writes past the end, and the scanner's margin of 4.
++    const size_t wanted = vita_count_structurals(_buf, _len) + 16;
++    if (wanted > vita_structural_capacity || !structural_indexes) {
++      structural_indexes.reset();
++      structural_indexes.reset(new (std::nothrow) uint32_t[wanted]);
++      vita_structural_capacity = structural_indexes ? wanted : 0;
++      if (!structural_indexes) { return MEMALLOC; }
++    }
++  }
++#endif
+   stage1::structural_scanner scanner(*this, partial);
+   return scanner.scan();
+ }
+@@ -442,11 +504,60 @@
  namespace simdjson {
  namespace fallback {
  
@@ -85,8 +141,8 @@
 +      case '{': case '[': case '}': case ']': tape += 1; break;
 +      case ':': case ',': break;
 +      case '"': tape += 1; strings += size_t(end - at) + 5; break;
-+      // Numbers may be kept as strings (number_as_string), so they are counted for the string buffer too.
-+      default: tape += 2; strings += size_t(end - at) + 5; break;
++      // Numbers are kept as strings only with number_as_string; then they need string buffer room too.
++      default: tape += 2; if (parser._number_as_string) { strings += size_t(end - at) + 5; } break;
 +    }
 +  }
 +  doc.tape.reset();
@@ -106,8 +162,16 @@
  simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document &_doc) noexcept {
 +#ifdef __vita__
 +  if (auto error = vita_size_document(*this, _doc)) { return error; }
-+#endif
++  // The index is spent once the tape is built: free it (14 MB for a 13 MB glTF) before the caller reads the document.
++  // Stage 1 makes a new one for the next document.
++  const error_code result = stage2::tape_builder::parse_document<false>(*this, _doc);
++  structural_indexes.reset();
++  vita_structural_capacity = 0;
++  n_structural_indexes = 0;
++  return result;
++#else
    return stage2::tape_builder::parse_document<false>(*this, _doc);
++#endif
  }
  
  simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
